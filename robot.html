@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<title>NSK Robot Head</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;font-family:system-ui,sans-serif;color:#cfe;-webkit-user-select:none;user-select:none}
+canvas#face{position:fixed;inset:0;width:100%;height:100%}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#000;z-index:5;text-align:center;gap:16px;padding:20px}
+#start h1{font-size:28px;margin:0;color:#4ff;font-weight:500}
+#start p{opacity:.75;max-width:320px;font-size:15px;line-height:1.5;margin:0}
+#start button{font-size:22px;padding:16px 40px;border-radius:40px;border:0;background:#13a6c9;color:#fff}
+#gear{position:fixed;top:10px;right:10px;z-index:4;background:none;border:0;color:#fff;opacity:.22;font-size:28px;padding:6px}
+#say{position:fixed;left:0;right:0;bottom:6%;text-align:center;font-size:20px;color:#9ff;z-index:3;padding:0 24px;pointer-events:none}
+#ear{position:fixed;left:12px;top:12px;z-index:3;font-size:22px;opacity:0;transition:opacity .2s}
+#panel{position:fixed;left:0;right:0;bottom:0;max-height:75%;overflow:auto;background:rgba(4,14,22,.96);z-index:6;padding:12px 14px 20px;font-size:13px;display:none;border-top:1px solid #2aa;touch-action:pan-y;-webkit-user-select:text;user-select:text}
+#panel.on{display:block}
+#panel h3{font-size:14px;margin:10px 0 4px;color:#7ff;font-weight:500}
+.row{display:flex;align-items:center;gap:8px;margin:3px 0}
+.row b{width:70px;font-weight:500;flex:none}
+.row span{width:44px;text-align:right;font-family:monospace;flex:none}
+.bar{flex:1;height:10px;background:#123;border-radius:5px;overflow:hidden}
+.bar i{display:block;height:100%;background:#4ff;width:0}
+#panel button,#panel select,#panel input[type=text]{font-size:15px;padding:9px 12px;margin:4px 3px 4px 0;border-radius:10px;border:1px solid #2aa;background:#0b2533;color:#dff}
+#panel label{display:inline-block;margin:6px 10px 6px 0;font-size:14px}
+#log{font-family:monospace;font-size:11.5px;white-space:pre-wrap;max-height:130px;overflow:auto;background:#000c;padding:6px;border-radius:6px;margin-top:6px}
+</style>
+</head>
+<body>
+<canvas id="face"></canvas>
+<div id="ear">👂</div>
+<div id="say"></div>
+<button id="gear" aria-label="Brain panel">⚙</button>
+
+<div id="panel">
+  <div class="row"><b>Mood</b><div id="pMood" style="flex:1"></div></div>
+  <div class="row"><b>Energy</b><div class="bar"><i id="pE"></i></div><span id="pEv"></span></div>
+  <h3>Neurons (firing rate)</h3>
+  <div id="pN"></div>
+  <h3>Bonds — fire together, wire together</h3>
+  <div id="pW"></div>
+  <h3>Controls</h3>
+  <div>
+    <button id="bTalk">🎤 Talk</button>
+    <button id="bBody">🦾 Connect body</button>
+    <select id="sLang"><option value="en-IN">English</option><option value="ta-IN">தமிழ்</option></select>
+  </div>
+  <div>
+    <label><input type="checkbox" id="cAlways"> Always listen (say my name)</label>
+    <label><input type="checkbox" id="cFlip"> Flip eyes</label>
+  </div>
+  <div class="row"><b>My name</b><input type="text" id="iName" style="flex:1"></div>
+  <h3>Body</h3>
+  <div id="pBody">No body connected.</div>
+  <div style="margin-top:8px">
+    <button id="bReset">Reset brain</button>
+    <button id="bClose">Close</button>
+  </div>
+  <div id="log"></div>
+</div>
+
+<div id="start">
+  <h1>NSK Robot Head</h1>
+  <p>Tap the button to wake me up.<br>Allow <b>camera</b>, <b>microphone</b> and <b>Bluetooth</b> when asked.</p>
+  <button id="bStart">Wake up</button>
+  <p style="font-size:12px;opacity:.5">Tap my face = touch + talk. Long-press = pat my head. ⚙ = brain panel.</p>
+</div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const LS = 'nsk_robot_head_v1';
+
+/* ---------------- memory (saved on the phone) ---------------- */
+let S = {name:'NSK', lang:'en-IN', always:false, flip:false, owner:''};
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(LS) || '{}'); Object.assign(S, saved.S || {}); } catch(e) {}
+
+const logLines = [];
+function log(s){
+  const t = new Date().toLocaleTimeString();
+  logLines.push(t + '  ' + s); if (logLines.length > 60) logLines.shift();
+  const el = $('log'); if (el) { el.textContent = logLines.join('\n'); el.scrollTop = 1e9; }
+}
+const R = (en, ta) => S.lang.startsWith('ta') ? ta : en;
+
+/* ---------------- BRAIN: spiking neurons + Hebbian bonds + energy ---------------- */
+class Neuron {
+  constructor(n){ this.n=n; this.v=0; this.th=1; this.adapt=0; this.rate=0; this.last=-1e9; this.total=0; this.inp=0; this.nov=1; }
+}
+const brain = {
+  N:{}, w: saved.w || {}, energy: (saved.energy ?? 80), born: saved.born || Date.now(), t:0,
+  add(n){ return this.N[n] || (this.N[n] = new Neuron(n)); },
+  feed(n, x){ this.add(n).inp += x; },
+  tick(dt){
+    const t = (this.t += dt), fired = [];
+    for (const k in this.N){
+      const u = this.N[k];
+      u.v = u.v*Math.exp(-dt/0.4) + u.inp*(1 - u.adapt); u.inp = 0;
+      let f = 0;
+      if (u.v >= u.th){ f=1; u.v=0; u.last=t; u.total++; u.nov = 1-u.adapt; u.adapt = Math.min(.9, u.adapt+.04); fired.push(k); }
+      u.adapt *= Math.exp(-dt/60);                       // habituation slowly fades
+      u.rate += ((f/dt) - u.rate) * Math.min(1, dt/2);   // smoothed spikes per second
+    }
+    for (const a of fired) for (const k in this.N){      // Hebbian: fire together, wire together
+      if (k===a) continue;
+      if (t - this.N[k].last < 0.5){
+        const key = a<k ? a+'|'+k : k+'|'+a, w = this.w[key] || 0;
+        this.w[key] = w + 0.03*(1-w);
+      }
+    }
+    for (const key in this.w){ this.w[key] *= Math.exp(-dt/3600); if (this.w[key] < 0.002) delete this.w[key]; }
+    return fired;
+  }
+};
+['light','motion','sound','loud','touch','shake','tilt','voice'].forEach(n=>brain.add(n));
+
+function save(){
+  try { localStorage.setItem(LS, JSON.stringify({S, w:brain.w, energy:brain.energy, born:brain.born})); } catch(e) {}
+}
+
+/* ---------------- senses ---------------- */
+const sense = {light:0, motion:0, mx:.5, my:.5, sound:0, shake:0, tilt:0};
+let video=null, audioCtx=null, analyser=null, micStream=null, soundBase=0.02;
+let speaking=false, listening=false;
+let lastSeen=0, lastHeard=0, lastTouch=0, addressedAt=-99, lastHello=-999;
+
+const vc = document.createElement('canvas'); vc.width=64; vc.height=48;
+const vx = vc.getContext('2d', {willReadFrequently:true});
+let prevL = null;
+function look(){
+  if (!video || video.readyState < 2) return;
+  vx.drawImage(video, 0, 0, 64, 48);
+  const d = vx.getImageData(0,0,64,48).data, n = 64*48, L = new Uint8Array(n);
+  let sum=0, mc=0, sx=0, sy=0;
+  for (let i=0;i<n;i++){
+    const l = (d[i*4]*3 + d[i*4+1]*6 + d[i*4+2]) / 10 | 0; L[i]=l; sum+=l;
+    if (prevL && Math.abs(l-prevL[i]) > 28){ mc++; sx += i%64; sy += (i/64|0); }
+  }
+  prevL = L;
+  sense.light = sum/n/255;
+  sense.motion = mc/n;
+  if (mc > 15){ sense.mx = sx/mc/64; sense.my = sy/mc/48; }
+}
+
+async function startCamera(){
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:320, height:240}});
+    video = document.createElement('video'); video.muted=true; video.playsInline=true; video.srcObject=st; await video.play();
+    setInterval(look, 100); log('eyes: camera on');
+  } catch(e){ log('eyes: camera not allowed ('+e.name+')'); }
+}
+
+async function startHearing(){
+  if (micStream || listening) return;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}});
+    audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') await audioCtx.resume();
+    const src = audioCtx.createMediaStreamSource(micStream);
+    analyser = audioCtx.createAnalyser(); analyser.fftSize = 512; src.connect(analyser);
+  } catch(e){ log('ears: microphone not allowed ('+e.name+')'); micStream=null; analyser=null; }
+}
+function stopHearing(){
+  if (micStream){ micStream.getTracks().forEach(t=>t.stop()); micStream=null; }
+  analyser=null;
+}
+const abuf = new Float32Array(512);
+function hear(){
+  if (!analyser){ sense.sound=0; return; }
+  analyser.getFloatTimeDomainData(abuf);
+  let s=0; for (let i=0;i<abuf.length;i++) s+=abuf[i]*abuf[i];
+  const rms = Math.sqrt(s/abuf.length);
+  sense.sound = Math.min(1, rms*8);
+  if (!speaking && rms > 0.15 && rms > soundBase*4){ brain.feed('loud', 1.5); onStartle(); }
+  soundBase += (rms - soundBase) * 0.01;
+  if (rms > soundBase*2 && rms > 0.03) lastHeard = brain.t;
+}
+
+addEventListener('devicemotion', e=>{
+  const a = e.acceleration;
+  if (a && a.x != null) sense.shake = Math.hypot(a.x, a.y, a.z);
+  else if (e.accelerationIncludingGravity){ const g=e.accelerationIncludingGravity, mag=Math.hypot(g.x||0,g.y||0,g.z||0); sense.shake = mag > 2 ? Math.abs(mag-9.8) : 0; }
+});
+addEventListener('deviceorientation', e=>{
+  if (e.gamma != null) sense.tilt = Math.abs(e.gamma);
+});
+
+/* ---------------- moods & face ---------------- */
+const MOODS = {
+  calm:    {c:[60,255,255], open:1,    smile:.25, lid:0,   happy:0, tilt:0},
+  happy:   {c:[80,255,140], open:.95,  smile:.9,  lid:0,   happy:1, tilt:0},
+  curious: {c:[190,140,255],open:1.12, smile:0,   lid:0,   happy:0, tilt:1},
+  alert:   {c:[255,190,60], open:1.25, smile:-.35,lid:.38, happy:0, tilt:0},
+  sleepy:  {c:[50,120,200], open:.3,   smile:0,   lid:0,   happy:0, tilt:0},
+  bored:   {c:[90,170,210], open:.62,  smile:-.2, lid:0,   happy:0, tilt:0},
+  sleeping:{c:[30,70,130],  open:.05,  smile:0,   lid:0,   happy:0, tilt:0}
+};
+const MOOD_TA = {calm:'அமைதி', happy:'மகிழ்ச்சி', curious:'ஆர்வம்', alert:'எச்சரிக்கை', sleepy:'தூக்கம்', bored:'சலிப்பு', sleeping:'உறக்கம்'};
+let mood='calm', startleT=0, happyT=0, curiousT=0, sleepCmd=false;
+const P = JSON.parse(JSON.stringify(MOODS.calm));
+const gaze = {x:0, y:0, tx:0, ty:0, next:0, overT:0};
+let blinkStart=-1, nextBlink=3;
+
+function onStartle(){
+  if (mood==='sleeping'){ wake(); }
+  startleT = 1.6; happyT = 0;
+  stopDrive();
+}
+function wake(){ if (mood==='sleeping'){ mood='alert'; sleepCmd=false; startleT=1.2; log('woke up'); } }
+
+function decideMood(){
+  const t = brain.t, alone = t - Math.max(lastSeen, lastHeard, lastTouch);
+  if (mood==='sleeping'){
+    if (brain.energy >= 100 && !sleepCmd && alone < 300) wake();
+    return;
+  }
+  if (startleT > 0) return mood='alert';
+  if (happyT > 0)   return mood='happy';
+  if (brain.energy < 10 && alone > 30) { mood='sleeping'; log('fell asleep (tired)'); return; }
+  if (alone > 300) { mood='sleeping'; log('fell asleep (alone 5 min)'); return; }
+  if (curiousT > 0) return mood='curious';
+  if (brain.energy < 25) return mood='sleepy';
+  if (alone > 90) return mood='bored';
+  mood='calm';
+}
+
+const cv = $('face'), g = cv.getContext('2d');
+let W=0, H=0;
+function resize(){ const d=Math.min(2, devicePixelRatio||1); W=cv.width=innerWidth*d; H=cv.height=innerHeight*d; }
+addEventListener('resize', resize); resize();
+
+function rr(x,y,w,h,r){
+  r = Math.min(r, w/2, h/2);
+  g.beginPath(); g.moveTo(x+r,y); g.arcTo(x+w,y,x+w,y+h,r); g.arcTo(x+w,y+h,x,y+h,r); g.arcTo(x,y+h,x,y,r); g.arcTo(x,y,x+w,y,r); g.closePath(); g.fill();
+}
+
+function draw(dt){
+  const m = MOODS[mood], k = Math.min(1, dt*5);
+  for (const key of ['open','smile','lid','happy','tilt']) P[key] += (m[key]-P[key])*k;
+  for (let i=0;i<3;i++) P.c[i] += (m.c[i]-P.c[i])*k;
+
+  // blinking
+  const t = brain.t; let bo = 1;
+  if (mood!=='sleeping'){
+    if (blinkStart<0 && t>nextBlink){ blinkStart=t; }
+    if (blinkStart>=0){ const p=(t-blinkStart)/0.18; if (p>=1){ blinkStart=-1; nextBlink=t+2.5+Math.random()*4; } else bo = 1-Math.sin(Math.PI*p); }
+  }
+  // gaze
+  gaze.x += (gaze.tx-gaze.x)*Math.min(1,dt*8); gaze.y += (gaze.ty-gaze.y)*Math.min(1,dt*8);
+
+  g.fillStyle='#000'; g.fillRect(0,0,W,H);
+  const u = Math.min(W, H*0.8), ew = u*0.26, ehB = ew*1.15, cx = W/2, ey = H*0.42, sep = u*0.2+ew*0.5;
+  const gx = gaze.x*ew*0.4, gy = gaze.y*ehB*0.28;
+  const col = `rgb(${P.c.map(v=>Math.round(v)).join(',')})`;
+
+  for (const s of [-1,1]){
+    const x = cx + s*sep + gx;
+    const eh = Math.max(ew*0.05, ehB*P.open*bo*(1 + s*0.13*P.tilt));
+    const top = ey + gy - eh/2;
+    g.shadowColor=col; g.shadowBlur=ew*0.22; g.fillStyle=col;
+    rr(x-ew/2, top, ew, eh, Math.min(ew,eh)*0.32);
+    g.shadowBlur=0; g.fillStyle='#000';
+    if (P.lid > 0.02){                                   // angry/alert brow cut
+      const inner = x - s*ew/2, outer = x + s*ew/2, m2 = s*ew*0.08;
+      g.beginPath(); g.moveTo(inner-m2, top-4); g.lineTo(inner-m2, top+eh*P.lid); g.lineTo(outer+m2, top-4); g.closePath(); g.fill();
+    }
+    if (P.happy > 0.03){                                 // happy ^ ^ eyes
+      g.beginPath(); g.ellipse(x, top+eh+eh*0.12, ew*0.68, eh*0.62*P.happy, 0, 0, Math.PI*2); g.fill();
+    }
+    if (P.open*bo > 0.45){                               // shine
+      g.fillStyle='rgba(255,255,255,.75)';
+      g.beginPath(); g.arc(x+ew*0.22, top+eh*0.24, ew*0.07, 0, Math.PI*2); g.fill();
+    }
+  }
+
+  // mouth
+  const my = H*0.7, mw = ew*0.95;
+  g.strokeStyle=col; g.fillStyle=col; g.lineWidth=ew*0.07; g.lineCap='round';
+  if (speaking){
+    const op = 0.25 + 0.75*Math.abs(Math.sin(t*13)*Math.sin(t*5.3));
+    g.beginPath(); g.ellipse(cx, my, mw*0.32, ew*0.2*op+2, 0, 0, Math.PI*2); g.fill();
+  } else {
+    g.beginPath(); g.moveTo(cx-mw/2, my); g.quadraticCurveTo(cx, my + P.smile*ew*0.38, cx+mw/2, my); g.stroke();
+  }
+  if (mood==='sleeping'){
+    g.fillStyle=col; g.font=`${Math.round(ew*0.3)}px sans-serif`;
+    const z = (t*0.6)%1;
+    g.globalAlpha = 1-z; g.fillText('z', cx+sep, ey - ew*0.5 - z*ew*0.8);
+    g.globalAlpha = Math.max(0,1-((z+.5)%1)); g.fillText('Z', cx+sep+ew*0.3, ey - ew*0.8 - ((z+.5)%1)*ew*0.8);
+    g.globalAlpha = 1;
+  }
+}
+
+/* ---------------- voice ---------------- */
+let voices = [];
+function loadVoices(){ voices = speechSynthesis.getVoices(); }
+if ('speechSynthesis' in window){ loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+let sayTimer=0;
+function say(text){
+  log('say: '+text);
+  $('say').textContent = text; clearTimeout(sayTimer); sayTimer = setTimeout(()=>{$('say').textContent='';}, 5000);
+  if (!('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = S.lang;
+  const v = voices.find(v=>v.lang.replace('_','-')===S.lang) || voices.find(v=>v.lang.startsWith(S.lang.slice(0,2)));
+  if (v) u.voice = v;
+  u.rate = 1; u.pitch = 1.15;
+  u.onstart = ()=>{ speaking=true; };
+  u.onend = u.onerror = ()=>{ speaking=false; };
+  speechSynthesis.speak(u);
+}
+const greet = () => S.owner
+  ? R(`Hello ${S.owner}!`, `வணக்கம் ${S.owner}!`)
+  : R(`Hello! I am ${S.name}.`, `வணக்கம்! நான் ${S.name}.`);
+function feelText(){
+  const e = Math.round(brain.energy);
+  return R(`I feel ${mood}. My energy is ${e} percent.`, `எனக்கு ${MOOD_TA[mood]} உணர்வு. என் ஆற்றல் ${e} சதவீதம்.`);
+}
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+function listenOnce(){
+  if (!SR){ say(R('Speech listening is not available here.','இங்கே பேச்சு கேட்பது இயலாது.')); return; }
+  if (listening) return;
+  stopHearing();
+  const r = new SR(); r.lang = S.lang; r.interimResults = false; r.maxAlternatives = 1;
+  r.onresult = e => heard(e.results[0][0].transcript);
+  r.onerror = e => { if (e.error!=='no-speech' && e.error!=='aborted') log('listen: '+e.error); };
+  r.onend = () => {
+    listening=false; $('ear').style.opacity=0;
+    if (S.always && !document.hidden) setTimeout(listenOnce, 400); else startHearing();
+  };
+  listening = true; $('ear').style.opacity = 0.8;
+  try { r.start(); } catch(e){ listening=false; $('ear').style.opacity=0; startHearing(); }
+}
+
+function has(t, arr){ return arr.some(w=>t.includes(w)); }
+function heard(raw){
+  const t = ' ' + raw.toLowerCase().trim() + ' ';
+  log('heard: '+raw);
+  lastHeard = brain.t; brain.feed('voice', 1.5);
+  if (mood==='sleeping') wake();
+  if (S.always){
+    const named = t.includes(S.name.toLowerCase()) || has(t, ['robot','ரோபோ']);
+    if (!named && brain.t - addressedAt > 20) return;
+    addressedAt = brain.t;
+  }
+  happyT = 2;
+  let m;
+  if ((m = raw.match(/my name is\s+(\S+)/i)) || (m = raw.match(/என் பெயர்\s*(\S+)/)) || (m = raw.match(/en peyar\s+(\S+)/i))){
+    S.owner = m[1]; save();
+    return say(R(`Nice to meet you, ${m[1]}. I will remember you.`, `உங்களை சந்தித்ததில் மகிழ்ச்சி, ${m[1]}. நான் உங்களை நினைவில் வைத்துக்கொள்வேன்.`));
+  }
+  if (has(t, ['your name','who are you','உன் பெயர்','உங்கள் பெயர்','நீ யார்','un peyar'])) return say(R(`My name is ${S.name}. I am a robot head.`, `என் பெயர் ${S.name}. நான் ஒரு ரோபோ தலை.`));
+  if (has(t, ['how are you','feel','எப்படி','eppadi'])) return say(feelText());
+  if (has(t, ['sleep','தூங்கு','thoongu'])){ say(R('Good night.','இனிய இரவு.')); setTimeout(()=>{ mood='sleeping'; sleepCmd=true; }, 1500); return; }
+  if (has(t, ['time','நேரம்','neram'])) return say(R('The time is ','நேரம் ') + new Date().toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit'}));
+  if (has(t, ['stop','நில்','nillu'])) return move('stop');
+  if (has(t, ['forward','முன்','munn'])) return move('fwd');
+  if (has(t, [' back','பின்','pinn'])) return move('back');
+  if (has(t, [' left','இடது','idathu','idadhu'])) return move('left');
+  if (has(t, [' right','வலது','valathu','valadhu'])) return move('right');
+  if (has(t, [' hello',' hi ',' hai ','vanakkam','வணக்கம்'])) return say(greet());
+  if (has(t, ['thank','நன்றி','nandri'])) return say(R('You are welcome.','பரவாயில்லை.'));
+  say(R("I don't understand that yet. I am still learning.", "அது எனக்கு இன்னும் புரியவில்லை. நான் கற்றுக்கொண்டிருக்கிறேன்."));
+}
+
+/* ---------------- BODY: plug-and-play over Bluetooth (ESP32, Nordic UART) ---------------- */
+const UART='6e400001-b5a3-f393-e0a9-e50e24dcca9e', RXC='6e400002-b5a3-f393-e0a9-e50e24dcca9e', TXC='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const body = {dev:null, rx:null, parts:[], name:'', buf:''};
+const enc = new TextEncoder(), dec = new TextDecoder();
+let sendQ = Promise.resolve();
+function send(o){
+  if (!body.rx) return;
+  const b = enc.encode(JSON.stringify(o)+'\n');
+  sendQ = sendQ.then(async()=>{ for (let i=0;i<b.length;i+=20) await body.rx.writeValue(b.slice(i,i+20)); }).catch(e=>log('send: '+e.message));
+}
+async function connectBody(){
+  if (!navigator.bluetooth){ say(R('Bluetooth is not available in this browser.','இந்த உலாவியில் புளூடூத் இல்லை.')); return; }
+  try {
+    const dev = await navigator.bluetooth.requestDevice({filters:[{services:[UART]}]});
+    const srv = await (await dev.gatt.connect()).getPrimaryService(UART);
+    body.rx = await srv.getCharacteristic(RXC);
+    const tx = await srv.getCharacteristic(TXC);
+    await tx.startNotifications();
+    tx.addEventListener('characteristicvaluechanged', e=>onBodyData(dec.decode(e.target.value)));
+    dev.addEventListener('gattserverdisconnected', ()=>{
+      body.rx=null; body.parts=[]; showBody(); log('body disconnected');
+      say(R('I lost my body.','என் உடலுடன் தொடர்பு போய்விட்டது.'));
+    });
+    body.dev = dev; log('body connected: '+(dev.name||'?'));
+    send({cmd:'who'});
+  } catch(e){ log('body: '+e.message); }
+}
+function onBodyData(s){
+  body.buf += s;
+  let i;
+  while ((i = body.buf.indexOf('\n')) >= 0){
+    const line = body.buf.slice(0,i).trim(); body.buf = body.buf.slice(i+1);
+    if (!line) continue;
+    let j; try { j = JSON.parse(line); } catch(e){ log('body says: '+line); continue; }
+    if (j.parts){                                   // body introduces itself
+      body.parts = j.parts; body.name = j.body || 'body';
+      j.parts.filter(p=>p.type==='sensor').forEach(p=>brain.add(p.id));
+      showBody();
+      const list = j.parts.map(p=>p.id).join(', ');
+      say(R(`I have a body now. I can feel: ${list}.`, `எனக்கு இப்போது உடல் உள்ளது. என் பாகங்கள்: ${list}.`));
+      happyT = 3;
+    }
+    if (j.sense) brain.feed(j.sense, (j.v ?? 1) * 1.5);           // new body senses become neurons
+    if (j.ev === 'bump'){ brain.feed('shake', 1.5); onStartle(); }
+  }
+}
+function showBody(){
+  $('pBody').textContent = body.rx
+    ? `${body.name}: ` + (body.parts.map(p=>`${p.id} (${p.type})`).join(', ') || 'waiting for parts list…')
+    : 'No body connected.';
+}
+const part = type => body.parts.find(p=>p.type===type);
+function stopDrive(){ const d=part('drive'); if (d) send({cmd:'drive', id:d.id, l:0, r:0, ms:0}); }
+function move(dir){
+  const d = part('drive');
+  if (!d){
+    if (dir==='left' || dir==='right'){ gaze.tx = dir==='left' ? -1 : 1; gaze.ty=0; gaze.overT=2.5; }
+    return say(R('I have no wheels yet, so I can only look.','எனக்கு இன்னும் சக்கரங்கள் இல்லை, அதனால் பார்க்க மட்டும் முடியும்.'));
+  }
+  const sp = {fwd:[70,70], back:[-70,-70], left:[-60,60], right:[60,-60], stop:[0,0]}[dir];
+  send({cmd:'drive', id:d.id, l:sp[0], r:sp[1], ms: dir==='stop'?0:1500});
+  say(dir==='stop' ? R('Stopping.','நிற்கிறேன்.') : R('Moving.','நகர்கிறேன்.'));
+}
+let lastNeck=90, neckT=0;
+function neckFollow(dt){
+  neckT += dt; if (neckT < 0.25) return; neckT = 0;
+  const n = body.parts.find(p=>p.type==='servo' && /neck|pan/i.test(p.id));
+  if (!n) return;
+  const a = Math.round(90 + gaze.x*40);
+  if (Math.abs(a-lastNeck) >= 3){ lastNeck=a; send({cmd:'servo', id:n.id, a}); }
+}
+
+/* ---------------- touch ---------------- */
+let downAt = -1;
+cv.addEventListener('pointerdown', ()=>{ downAt = performance.now(); });
+cv.addEventListener('pointerup', ()=>{
+  if (downAt < 0) return;
+  const held = performance.now() - downAt; downAt = -1;
+  lastTouch = brain.t; brain.feed('touch', held > 700 ? 3 : 1.5);
+  if (mood==='sleeping'){ wake(); return; }
+  happyT = held > 700 ? 3 : 1.2;
+  if (held > 700) say(R('That feels nice.','அது இனிமையாக இருக்கிறது.'));
+  else if (!S.always) listenOnce();
+});
+
+/* ---------------- main loop ---------------- */
+let lastFrame = performance.now(), saveT = 0;
+function loop(now){
+  const dt = Math.max(0.001, Math.min(0.1, (now-lastFrame)/1000)); lastFrame = now;
+  hear();
+  brain.feed('light',  sense.light*dt*4);
+  brain.feed('motion', Math.min(1, sense.motion*20)*dt*6);
+  if (!speaking) brain.feed('sound', sense.sound*dt*5);
+  brain.feed('shake',  Math.min(1, sense.shake/6)*dt*8);
+  brain.feed('tilt',   Math.min(1, sense.tilt/45)*dt*4);
+  const fired = brain.tick(dt);
+
+  if (sense.shake > 8 && startleT <= 0) onStartle();
+  if (sense.motion > 0.01){
+    lastSeen = brain.t;
+    if (gaze.overT <= 0){
+      const fx = S.flip ? -1 : 1;
+      gaze.tx = fx * (0.5 - sense.mx) * 2.2; gaze.ty = (sense.my - 0.5) * 1.6;
+    }
+    if (mood==='sleeping' && sense.motion > 0.12) wake();
+  } else if (gaze.overT <= 0 && brain.t > gaze.next){
+    gaze.tx = (Math.random()*2-1)*0.6; gaze.ty = (Math.random()*2-1)*0.3; gaze.next = brain.t + 1.5 + Math.random()*3;
+  }
+  if (fired.includes('motion') && brain.N.motion.nov > 0.6) curiousT = 2.5;
+  // someone appears after I was alone → greet
+  if (sense.motion > 0.04 && brain.t - lastHello > 120 && brain.t - Math.max(lastHeard,lastTouch) > 60 && mood!=='sleeping' && brain.t > 10){
+    lastHello = brain.t; happyT = 2; say(greet());
+  }
+
+  // neural energy
+  const act = Math.min(3, Object.values(brain.N).reduce((s,u)=>s+u.rate,0));
+  if (mood==='sleeping') brain.energy = Math.min(100, brain.energy + dt*1.0);
+  else brain.energy = Math.max(0, brain.energy - dt*(0.02 + act*0.03));
+
+  startleT -= dt; happyT -= dt; curiousT -= dt; gaze.overT -= dt;
+  if (mood==='sleeping'){ gaze.tx = 0; gaze.ty = 0.3; }
+  decideMood();
+  draw(dt);
+  if (body.rx) neckFollow(dt);
+  saveT += dt; if (saveT > 10){ saveT = 0; save(); }
+  requestAnimationFrame(loop);
+}
+
+/* ---------------- brain panel ---------------- */
+function updPanel(){
+  if (!$('panel').classList.contains('on')) return;
+  $('pMood').textContent = `${mood} · age ${Math.floor((Date.now()-brain.born)/86400000)} days` + (S.owner ? ` · owner ${S.owner}` : '');
+  $('pE').style.width = brain.energy + '%'; $('pEv').textContent = Math.round(brain.energy);
+  $('pN').innerHTML = Object.values(brain.N).map(u=>
+    `<div class="row"><b>${u.n}</b><div class="bar"><i style="width:${Math.min(100,u.rate*40)}%"></i></div><span>${u.rate.toFixed(1)}</span></div>`).join('');
+  const top = Object.entries(brain.w).sort((a,b)=>b[1]-a[1]).slice(0,6);
+  $('pW').innerHTML = top.length ? top.map(([k,v])=>`<div class="row"><b style="width:auto;flex:1">${k.replace('|',' ↔ ')}</b><span>${v.toFixed(2)}</span></div>`).join('') : '<div style="opacity:.6">No bonds yet — I am still learning.</div>';
+}
+setInterval(updPanel, 500);
+
+$('gear').onclick = ()=>{ $('panel').classList.toggle('on'); updPanel(); };
+$('bClose').onclick = ()=> $('panel').classList.remove('on');
+$('bTalk').onclick = ()=>{ $('panel').classList.remove('on'); listenOnce(); };
+$('bBody').onclick = connectBody;
+$('sLang').value = S.lang;
+$('sLang').onchange = e=>{ S.lang = e.target.value; save(); say(greet()); };
+$('cAlways').checked = S.always;
+$('cAlways').onchange = e=>{ S.always = e.target.checked; save(); if (S.always) listenOnce(); };
+$('cFlip').checked = S.flip;
+$('cFlip').onchange = e=>{ S.flip = e.target.checked; save(); };
+$('iName').value = S.name;
+$('iName').onchange = e=>{ S.name = e.target.value.trim() || 'NSK'; save(); };
+$('bReset').onclick = ()=>{
+  if (!confirm('Forget everything I learned?')) return;
+  brain.w = {}; brain.energy = 80; brain.born = Date.now(); S.owner=''; save(); log('brain reset');
+};
+
+/* ---------------- wake up ---------------- */
+let wakeLock = null;
+async function keepAwake(){ try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch(e){} }
+document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) keepAwake(); else save(); });
+
+$('bStart').onclick = async ()=>{
+  $('start').style.display = 'none';
+  try { await document.documentElement.requestFullscreen(); } catch(e){}
+  keepAwake();
+  try { if (typeof DeviceMotionEvent!=='undefined' && DeviceMotionEvent.requestPermission) await DeviceMotionEvent.requestPermission(); } catch(e){}
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  await startCamera();
+  await startHearing();
+  requestAnimationFrame(t=>{ lastFrame=t; loop(t); });
+  setTimeout(()=>say(S.owner ? R(`Hello ${S.owner}. I am awake.`, `வணக்கம் ${S.owner}. நான் எழுந்துவிட்டேன்.`)
+                             : R(`Hello. I am ${S.name}. I am awake. Tell me your name.`, `வணக்கம். நான் ${S.name}. நான் எழுந்துவிட்டேன். உங்கள் பெயரைச் சொல்லுங்கள்.`)), 600);
+  if (S.always) setTimeout(listenOnce, 3500);
+};
+log('NSK Robot Head v1 ready');
+</script>
+</body>
+</html>
